@@ -1,0 +1,14 @@
+opencv-python==4.10.0.84
+opencv-contrib-python==4.10.0.84
+mediapipe==0.10.9
+tensorflow==2.15.1
+keras==2.15.0
+protobuf==3.20.3
+scikit-learn
+pyttsx3
+torch
+torchvision
+numpy==1.26.4
+pandas
+pygame
+Pillow
