@@ -1,17 +1,16 @@
 import os
 import random
-from enum import Enum
 
 import cv2
 import numpy as np
 
+from ui.animation import scale_fade
 from ui.effects import (
     apply_camera_shake,
     apply_fade,
     apply_rgb_glitch,
     apply_zoom,
     clamp,
-    draw_energy_orb,
     draw_background_image,
     draw_glitch,
     draw_glowing_text,
@@ -19,18 +18,13 @@ from ui.effects import (
     draw_hollow_distortion_rings,
     draw_hollow_energy_rings,
     draw_hollow_purple_orb,
-    draw_ink_splatter,
-    draw_nebula_clouds,
     draw_radial_streaks,
     draw_red_fog,
     draw_scanlines,
     draw_shockwaves,
     draw_shrine_silhouette,
     draw_slash_attack,
-    draw_slashes,
-    draw_starfield,
     draw_status_panel,
-    draw_void_core,
     draw_vortex,
     draw_webcam_hud,
     draw_purple_atmosphere,
@@ -38,20 +32,29 @@ from ui.effects import (
     ease_out_cubic,
     make_canvas,
 )
+from ui.domain_clash import CLASH_DURATION, DomainClashController, DomainClashRenderer
 from ui.particles import ParticleSystem
-
-
-class DomainState(Enum):
-    NORMAL = "NORMAL"
-    OPENING = "OPENING"
-    DOMAIN_ACTIVE = "DOMAIN_ACTIVE"
-    DOMAIN_CLOSING = "DOMAIN_CLOSING"
-
-OPENING_DURATION = 2.0
+from ui.portrait_renderer import PortraitRenderer
+from ui.timeline import (
+    CLOSING_DURATION,
+    OPENING_DURATION,
+    REVEAL_DURATION,
+    DomainState,
+    TimelineController,
+)
 PORTRAIT_MAP = {
-    "InfiniteVoid":     os.path.join("assets", "portraits", "gojo.png"),
+    "InfiniteVoid": os.path.join("assets", "portraits", "gojo.png"),
     "MalevolentShrine": os.path.join("assets", "portraits", "sukuna.png"),
-    "HollowPurple":     os.path.join("assets", "portraits", "gojo_hollow.png"),
+    "HollowPurple": [
+        os.path.join("assets", "portraits", "gojo.png"),
+        os.path.join("assets", "portraits", "gojo_hollow.png"),
+    ],
+}
+
+PORTRAIT_GLOWS = {
+    "InfiniteVoid": (255, 210, 80),
+    "MalevolentShrine": (25, 35, 255),
+    "HollowPurple": (255, 70, 255),
 }
 
 
@@ -78,17 +81,29 @@ DOMAIN_STYLES = {
 
 
 class DomainScene:
-    def __init__(self, width=1280, height=720, close_duration=0.9, audio_path=None):
+    def __init__(self, width=1280, height=720, close_duration=CLOSING_DURATION, audio_path=None):
         self.width = width
         self.height = height
         self.close_duration = close_duration
+        self.timeline_controller = TimelineController(
+            opening_duration=OPENING_DURATION,
+            reveal_duration=REVEAL_DURATION,
+            closing_duration=close_duration,
+            clash_duration=CLASH_DURATION,
+        )
         self.state = DomainState.NORMAL
         self.domain = None
+        self.domain_started_at = 0.0
+        self.state_start_time = 0.0
+        self.elapsed_time = 0.0
+        self.transition_progress = 0.0
         self.active_started_at = 0.0
         self.closing_started_at = 0.0
         self.last_seen_at = 0.0
         self.last_time = 0.0
         self.activation_level = 0.0
+        self.reveal_action_done = False
+        self.pending_domain = None
 
         self.particles = ParticleSystem(max_particles=520)
         self.stars = self._create_stars(140)
@@ -99,6 +114,9 @@ class DomainScene:
         self.next_slash_at = 0.0
         self.backgrounds = self._load_backgrounds()
         self.video_backgrounds = self._load_video_backgrounds()
+        self.portrait_renderer = PortraitRenderer(PORTRAIT_MAP, PORTRAIT_GLOWS)
+        self.clash_controller = DomainClashController(duration=CLASH_DURATION)
+        self.clash_renderer = DomainClashRenderer()
 
         self.audio_paths = {
             "InfiniteVoid": audio_path or os.path.join("audio", "sfx", "infinite_void.mp3"),
@@ -127,28 +145,6 @@ class DomainScene:
     def active(self):
         return self.state != DomainState.NORMAL
 
-    def _load_portraits(self):
-        portraits = {}
-        for domain, path in PORTRAIT_MAP.items():
-            if not os.path.exists(path):
-                continue
-            img = cv2.imread(path, cv2.IMREAD_COLOR)
-            if img is not None:
-                portraits[domain] = cv2.resize(img, (350, 500), interpolation=cv2.INTER_AREA)
-        return portraits
-
-    def _draw_portrait(self, canvas, domain, progress):
-        portrait = self.portraits.get(domain) if hasattr(self, "portraits") else None
-        if portrait is None:
-            return
-        alpha = clamp(min(progress * 2, 1.0))
-        h, w = portrait.shape[:2]
-        y1, y2, x1, x2 = 100, 100 + h, 20, 20 + w
-        if y2 > canvas.shape[0] or x2 > canvas.shape[1]:
-            return
-        roi = canvas[y1:y2, x1:x2]
-        cv2.addWeighted(portrait, alpha, roi, 1.0 - alpha, 0, dst=roi)
-
     def resize(self, width, height):
         if self.width == width and self.height == height:
             return
@@ -161,6 +157,7 @@ class DomainScene:
         self.red_fog = self._create_red_fog(18)
         self.backgrounds = self._load_backgrounds()
         self.video_backgrounds = self._load_video_backgrounds()
+        self.portrait_renderer.clear_cache()
 
     def set_gesture_visible(self, domain, visible, now):
         if visible:
@@ -168,38 +165,49 @@ class DomainScene:
 
             if self.state == DomainState.NORMAL:
                 self.start(domain, now)
-            elif self.state in (DomainState.DOMAIN_CLOSING, DomainState.OPENING) and domain == self.domain:
-                self.state = DomainState.DOMAIN_ACTIVE
+            elif self.state == DomainState.CLASH:
+                if domain != self.domain and domain != self.pending_domain:
+                    self._start_clash(self.domain, domain, now)
+            elif self.state == DomainState.CLOSING and domain == self.domain:
+                self._enter_state(DomainState.ACTIVE, now)
                 self.closing_started_at = 0.0
             elif self.domain != domain:
-                self.start(domain, now)
-        elif self.state == DomainState.DOMAIN_ACTIVE and now - self.last_seen_at >= 0.5:
+                if self.state in (DomainState.REVEAL, DomainState.ACTIVE):
+                    self._start_clash(self.domain, domain, now)
+                else:
+                    self.start(domain, now)
+        elif self.state == DomainState.ACTIVE and now - self.last_seen_at >= 0.5:
             self.close(now)
 
     def start(self, domain, now):
-        self.state = DomainState.OPENING
+        self._enter_state(DomainState.OPENING, now)
         self.domain = domain
+        self.domain_started_at = now
         self.active_started_at = now
         self.last_seen_at = now
         self.last_time = now
         self.closing_started_at = 0.0
         self.activation_level = 0.0
+        self.elapsed_time = 0.0
+        self.transition_progress = 0.0
+        self.reveal_action_done = False
+        self.pending_domain = None
+        self.clash_controller.clear()
         self.particles.clear()
         self.slashes.clear()
-        self.next_slash_at = now + 0.25
-        self.portraits = self._load_portraits()
+        self.next_slash_at = now + OPENING_DURATION + REVEAL_DURATION
 
         style = self._style(domain)
         self.particles.burst(
             self.width / 2,
             self.height / 2,
-            count=80 if domain == "InfiniteVoid" else 70 if domain == "HollowPurple" else 60,
+            count=28 if domain == "InfiniteVoid" else 34 if domain == "HollowPurple" else 26,
             color=style["color"],
-            speed_range=(80, 540),
-            size_range=(1.8, 7.5),
-            life_range=(0.8, 2.6),
+            speed_range=(30, 170),
+            size_range=(1.2, 4.2),
+            life_range=(0.9, 1.8),
             behavior="spiral" if domain in ("InfiniteVoid", "HollowPurple") else "drift",
-            trail_length=6,
+            trail_length=5,
         )
 
         if domain in ("InfiniteVoid", "MalevolentShrine", "HollowPurple"):
@@ -208,11 +216,46 @@ class DomainScene:
             self._stop_audio()
 
     def close(self, now):
-        if self.state == DomainState.DOMAIN_CLOSING:
+        if self.state == DomainState.CLOSING:
             return
 
-        self.state = DomainState.DOMAIN_CLOSING
+        if self.state == DomainState.CLASH:
+            self.pending_domain = None
+            self.clash_controller.clear()
+
+        self._enter_state(DomainState.CLOSING, now)
         self.closing_started_at = now
+
+    def _start_clash(self, from_domain, to_domain, now):
+        if not from_domain or not to_domain or from_domain == to_domain:
+            return
+
+        self.pending_domain = to_domain
+        self.clash_controller.start(from_domain, to_domain, now)
+        self._enter_state(DomainState.CLASH, now)
+        self.particles.clear()
+        self.slashes.clear()
+        if to_domain in ("InfiniteVoid", "MalevolentShrine", "HollowPurple"):
+            self._play_audio(to_domain)
+
+    def _enter_state(self, state, now):
+        self.timeline_controller.enter(state, now)
+        self.state = self.timeline_controller.state
+        self.state_start_time = self.timeline_controller.state_start_time
+        self.elapsed_time = self.timeline_controller.elapsed_time
+        self.transition_progress = self.timeline_controller.transition_progress
+
+        if state == DomainState.REVEAL:
+            self.reveal_action_done = False
+        elif state == DomainState.ACTIVE:
+            self.active_started_at = now
+            self.next_slash_at = now + 0.15
+
+    def _state_duration(self, state=None):
+        return self.timeline_controller.duration_for(state or self.state)
+
+    def _timeline(self, now):
+        return self.timeline_controller.snapshot(now, self.domain_started_at)
 
     def update(self, now):
         if self.last_time <= 0:
@@ -220,11 +263,20 @@ class DomainScene:
 
         dt = min(0.05, max(0.001, now - self.last_time))
         self.last_time = now
+        self.timeline_controller.update(now)
+        self.state = self.timeline_controller.state
+        self.state_start_time = self.timeline_controller.state_start_time
+        self.elapsed_time = self.timeline_controller.elapsed_time
+        self.transition_progress = self.timeline_controller.transition_progress
 
-        if self.state == DomainState.OPENING and now - self.active_started_at >= OPENING_DURATION:
-            self.state = DomainState.DOMAIN_ACTIVE
+        if self.state == DomainState.OPENING and self.elapsed_time >= OPENING_DURATION:
+            self._enter_state(DomainState.REVEAL, now)
+        elif self.state == DomainState.REVEAL and self.elapsed_time >= REVEAL_DURATION:
+            self._enter_state(DomainState.ACTIVE, now)
+        elif self.state == DomainState.CLASH and self.clash_controller.finished(now):
+            self._finish_clash(now)
 
-        target = 1.0 if self.state in (DomainState.OPENING, DomainState.DOMAIN_ACTIVE) else 0.0
+        target = 1.0 if self.state in (DomainState.OPENING, DomainState.REVEAL, DomainState.ACTIVE, DomainState.CLASH) else 0.0
         speed = 4.4 if target > self.activation_level else 2.8
         self.activation_level += (target - self.activation_level) * clamp(dt * speed)
 
@@ -232,16 +284,41 @@ class DomainScene:
         self.particles.update(dt, center=center)
         self._update_slashes(dt)
 
-        if self.state == DomainState.DOMAIN_CLOSING:
+        if self.state == DomainState.CLOSING:
             self.particles.fade_all(0.93)
             if now - self.closing_started_at >= self.close_duration:
                 self.state = DomainState.NORMAL
+                self.timeline_controller.reset()
                 self.domain = None
+                self.pending_domain = None
+                self.clash_controller.clear()
+                self.domain_started_at = 0.0
+                self.state_start_time = self.timeline_controller.state_start_time
+                self.elapsed_time = self.timeline_controller.elapsed_time
+                self.transition_progress = self.timeline_controller.transition_progress
                 self.activation_level = 0.0
                 self.particles.clear()
                 self._stop_audio()
 
         return dt
+
+    def _finish_clash(self, now):
+        winner = self.pending_domain or self.clash_controller.to_domain
+        if not winner:
+            self.clash_controller.clear()
+            self._enter_state(DomainState.NORMAL, now)
+            return
+
+        self.domain = winner
+        self.pending_domain = None
+        self.domain_started_at = now - OPENING_DURATION - REVEAL_DURATION
+        self.active_started_at = now
+        self.closing_started_at = 0.0
+        self.reveal_action_done = False
+        self.clash_controller.clear()
+        self.particles.clear()
+        self.slashes.clear()
+        self._enter_state(DomainState.ACTIVE, now)
 
     def render_idle(self, webcam_frame, gesture, confidence):
         canvas = make_canvas(self.width, self.height)
@@ -265,47 +342,73 @@ class DomainScene:
         if self.state == DomainState.NORMAL:
             return self.render_idle(webcam_frame, gesture, confidence)
 
-        if self.state == DomainState.OPENING:
-            return self._render_opening(webcam_frame, now, gesture, confidence)
+        if self.state == DomainState.CLASH:
+            return self._render_clash(webcam_frame, now, gesture, confidence)
 
         style = self._style(self.domain)
-        elapsed = now - self.active_started_at
-        close_progress = 0.0
-        if self.state == DomainState.DOMAIN_CLOSING:
-            close_progress = clamp((now - self.closing_started_at) / self.close_duration)
+        timeline = self._timeline(now)
+        elapsed = timeline["domain_elapsed"]
+        close_progress = timeline["closing"]
 
         intensity = self._scene_intensity(elapsed, close_progress)
         canvas = make_canvas(self.width, self.height)
 
-        self._spawn_scene_particles(style, intensity)
+        self._spawn_scene_particles(style, intensity, timeline)
 
         if self.domain == "InfiniteVoid":
-            self._render_infinite_void(canvas, style, elapsed, intensity, close_progress)
+            self._render_infinite_void(canvas, style, elapsed, intensity, close_progress, timeline)
         elif self.domain == "MalevolentShrine":
-            self._render_malevolent_shrine(canvas, style, elapsed, intensity, close_progress)
+            self._render_malevolent_shrine(canvas, style, elapsed, intensity, close_progress, timeline)
         elif self.domain == "HollowPurple":
-            self._render_hollow_purple(canvas, style, elapsed, intensity, close_progress)
+            self._render_hollow_purple(canvas, style, elapsed, intensity, close_progress, timeline)
         else:
             self._render_generic(canvas, style, elapsed, intensity, close_progress)
 
         self.particles.draw(canvas, glow_strength=0.55 if self.domain == "InfiniteVoid" else 0.42)
-        self._draw_portrait(canvas, self.domain, intensity)
-        self._draw_title(canvas, style, elapsed, intensity, close_progress)
 
         if self.domain == "InfiniteVoid":
             zoom = 1.0 + 0.025 * intensity * ease_out_cubic(clamp(elapsed / 3.5))
             canvas = apply_zoom(canvas, zoom)
+        elif self.domain == "HollowPurple":
+            zoom = 1.0 + 0.018 * intensity * (0.5 + 0.5 * np.sin(elapsed * 4.2))
+            canvas = apply_zoom(canvas, zoom)
 
-        shake = int((2 + 5 * np.sin(elapsed * 2.1) ** 2) * intensity)
+        if self.domain == "MalevolentShrine":
+            shake = int((1 + 4 * np.sin(elapsed * 3.4) ** 2) * intensity)
+        else:
+            shake = int((1 + 2 * np.sin(elapsed * 2.1) ** 2) * intensity)
         canvas = apply_camera_shake(canvas, shake)
 
         fade_in = 1.0 - clamp(elapsed / 0.28)
         fade_out = ease_in_out(close_progress)
         canvas = apply_fade(canvas, max(fade_in, fade_out))
 
+        self.portrait_renderer.render(canvas, self.domain, timeline, elapsed)
+        self._draw_title(canvas, style, timeline, intensity, close_progress)
         draw_status_panel(canvas, gesture, confidence, state=self.state.value, activation_level=intensity)
         draw_webcam_hud(canvas, webcam_frame)
         draw_scanlines(canvas, opacity=0.075, spacing=5)
+        return canvas
+
+    def _render_clash(self, webcam_frame, now, gesture, confidence):
+        canvas = make_canvas(self.width, self.height)
+        timeline = self.clash_controller.timeline(now)
+        from_domain = self.clash_controller.from_domain or self.domain
+        to_domain = self.clash_controller.to_domain or self.pending_domain or self.domain
+
+        shake = self.clash_renderer.render(
+            canvas,
+            from_domain,
+            to_domain,
+            timeline,
+            particle_system=self.particles,
+        )
+        self.particles.draw(canvas, glow_strength=0.62)
+        canvas = apply_camera_shake(canvas, shake)
+
+        draw_status_panel(canvas, gesture, confidence, state=DomainState.CLASH.value, activation_level=timeline["progress"])
+        draw_webcam_hud(canvas, webcam_frame)
+        draw_scanlines(canvas, opacity=0.08, spacing=5)
         return canvas
 
     def _init_audio(self):
@@ -506,91 +609,54 @@ class DomainScene:
             slash["age"] += dt
         self.slashes = [slash for slash in self.slashes if slash["age"] < slash["life"]]
 
-    def _spawn_scene_particles(self, style, intensity):
+    def _spawn_scene_particles(self, style, intensity, timeline=None):
         color = style["color"]
         if intensity <= 0.03:
             return
 
+        state = timeline["state"] if timeline else self.state
+        progress = timeline["progress"] if timeline else self.transition_progress
+        if state == DomainState.CLOSING:
+            return
+
         if self.domain == "InfiniteVoid":
-            dust_count = 2 if intensity > 0.75 else 1
-            self.particles.spawn_cosmic_dust(self.width, self.height, dust_count, random.choice(((255, 120, 210), (180, 80, 255), color)), intensity=0.72 * intensity)
-            if random.random() < 0.45 * intensity:
-                self.particles.spawn_inward_star_streak(self.width, self.height, random.choice((style["secondary"], (255, 170, 235), (210, 115, 255))), intensity=intensity)
+            return
         elif self.domain == "MalevolentShrine":
-            self.particles.spawn_embers(self.width, self.height, 7 if intensity > 0.7 else 4, intensity=intensity)
-            if random.random() < 0.22 * intensity:
+            ember_count = 3 if state == DomainState.OPENING else 5 if state == DomainState.REVEAL else 7 if intensity > 0.7 else 4
+            self.particles.spawn_embers(self.width, self.height, ember_count, intensity=intensity)
+            if state == DomainState.ACTIVE and random.random() < 0.22 * intensity:
                 self.particles.spawn_blood_sparks(self.width, self.height, random.randint(2, 5), intensity=intensity)
         elif self.domain == "HollowPurple":
-            self.particles.spawn_hollow_purple_spiral(self.width, self.height, 6 if intensity > 0.72 else 4, intensity=intensity)
-            if random.random() < 0.28 * intensity:
-                self.particles.spawn_light_streak(self.width, self.height, style["secondary"], intensity=0.7 * intensity)
+            spiral_count = 3 if state == DomainState.OPENING else 5 if state == DomainState.REVEAL else 6 if intensity > 0.72 else 4
+            self.particles.spawn_hollow_purple_spiral(self.width, self.height, spiral_count, intensity=intensity)
+            if state in (DomainState.REVEAL, DomainState.ACTIVE) and random.random() < 0.28 * intensity:
+                self.particles.spawn_inward_star_streak(self.width, self.height, random.choice((style["secondary"], (255, 170, 235), (210, 115, 255))), intensity=intensity)
         else:
             self.particles.stream_from_edges(self.width, self.height, 3, color)
 
-    def _render_opening(self, webcam_frame, now, gesture, confidence):
-        elapsed = now - self.active_started_at
-        progress = clamp(elapsed / OPENING_DURATION)
-        style = self._style(self.domain)
-        canvas = make_canvas(self.width, self.height)
-        center = (self.width // 2, self.height // 2)
-
-        if self.domain == "InfiniteVoid":
-            self._render_infinite_void_opening(canvas, style, elapsed, progress)
-            self.particles.update(1 / 60)
-            self.particles.draw(canvas, glow_strength=0.48)
-            draw_status_panel(canvas, gesture, confidence, state="OPENING", activation_level=progress)
-            draw_webcam_hud(canvas, webcam_frame)
-            draw_scanlines(canvas, opacity=0.06, spacing=6)
-            return canvas
-
-        if progress < 0.25:
-            fade = clamp(elapsed / 0.25)
-            cv2.rectangle(canvas, (0, 0), (self.width, self.height), (0, 0, 0), -1)
-            canvas = apply_fade(canvas, 1.0 - fade)
-
-        elif progress < 0.5:
-            gather = clamp((elapsed - 0.5) / 0.5)
-            self.particles.burst(self.width / 2, self.height / 2, count=12,
-                color=style["color"], speed_range=(60, 200), size_range=(1, 4), life_range=(0.4, 1.0))
-            draw_radial_streaks(canvas, center, elapsed, style["secondary"], intensity=gather * 0.6, count=18)
-
-        else:
-            reveal = clamp((elapsed - 1.0) / 1.0)
-            draw_radial_streaks(canvas, center, elapsed, style["secondary"], intensity=0.7, count=24)
-            draw_glowing_text(canvas, "DOMAIN EXPANSION", (self.width // 2, int(self.height * 0.42)),
-                font_scale=1.4 + 0.2 * reveal, color=style["color"], thickness=3, glow_layers=5, alpha=reveal)
-
-        self.particles.update(1 / 60)
-        self.particles.draw(canvas)
-        canvas = apply_fade(canvas, 1.0 - clamp(elapsed / 0.5))
-        draw_status_panel(canvas, gesture, confidence, state="OPENING", activation_level=progress)
-        draw_webcam_hud(canvas, webcam_frame)
-        draw_scanlines(canvas, opacity=0.07, spacing=6)
-        return canvas
-
-    def _draw_cosmic_atmosphere(self, canvas, elapsed, intensity):
+    def _draw_void_atmosphere(self, canvas, elapsed, intensity):
         intensity = clamp(intensity)
         if intensity <= 0:
             return
 
         height, width = canvas.shape[:2]
-        scale = 0.32
+        scale = 0.28
         small_w = max(1, int(width * scale))
         small_h = max(1, int(height * scale))
         center = (small_w // 2, small_h // 2)
-        max_radius = int(np.hypot(small_w, small_h) * 0.62)
+        max_radius = int(np.hypot(small_w, small_h) * 0.70)
         atmosphere = np.zeros((small_h, small_w, 3), dtype=np.uint8)
 
         for radius_scale, color, alpha in (
-            (1.08, (42, 10, 30), 0.34),
-            (0.82, (72, 16, 58), 0.22),
-            (0.56, (80, 28, 8), 0.16),
+            (1.08, (26, 8, 34), 0.44),
+            (0.82, (58, 20, 72), 0.30),
+            (0.54, (70, 42, 22), 0.18),
         ):
             pulse = 0.94 + 0.06 * np.sin(elapsed * (0.7 + radius_scale))
             layer_color = tuple(int(channel * alpha) for channel in color)
             cv2.circle(atmosphere, center, int(max_radius * radius_scale * pulse), layer_color, -1, cv2.LINE_AA)
 
-        atmosphere = cv2.GaussianBlur(atmosphere, (0, 0), 15)
+        atmosphere = cv2.GaussianBlur(atmosphere, (0, 0), 17)
         atmosphere = cv2.resize(atmosphere, (width, height), interpolation=cv2.INTER_LINEAR)
         cv2.addWeighted(atmosphere, 0.9 * intensity, canvas, 1.0, 0, dst=canvas)
 
@@ -602,177 +668,201 @@ class DomainScene:
         canvas[:, :margin_x] = (canvas[:, :margin_x] * (1.0 - edge_alpha)).astype(np.uint8)
         canvas[:, -margin_x:] = (canvas[:, -margin_x:] * (1.0 - edge_alpha)).astype(np.uint8)
 
-    def _draw_nebula_expansion(self, canvas, elapsed, intensity, growth=1.0):
-        draw_nebula_clouds(canvas, self.nebula_clouds, elapsed * 0.62, intensity=0.78 * intensity * growth)
-        scale = 0.34
+    def _draw_void_nebula(self, canvas, elapsed, intensity, growth=1.0):
+        intensity = clamp(intensity)
+        if intensity <= 0:
+            return
+
+        scale = 0.30
         small_w = max(1, int(self.width * scale))
         small_h = max(1, int(self.height * scale))
         center_x = small_w / 2
         center_y = small_h / 2
         overlay = np.zeros((small_h, small_w, 3), dtype=np.uint8)
-        for index, color in enumerate(((255, 80, 180), (190, 65, 255), (255, 150, 85), (150, 35, 190))):
-            angle = elapsed * (0.18 + index * 0.035) + index * np.pi * 0.55
-            radius = min(small_w, small_h) * (0.23 + 0.13 * index) * growth
-            x = int(center_x + np.cos(angle) * radius)
-            y = int(center_y + np.sin(angle * 0.8) * radius * 0.55)
-            cv2.circle(overlay, (x, y), int(min(small_w, small_h) * (0.20 + index * 0.04) * growth), color, -1, cv2.LINE_AA)
-        overlay = cv2.GaussianBlur(overlay, (0, 0), 13)
-        overlay = cv2.resize(overlay, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
-        cv2.addWeighted(overlay, 0.18 * clamp(intensity), canvas, 1.0, 0, dst=canvas)
+        colors = ((230, 70, 120), (255, 95, 170), (180, 55, 230), (255, 130, 70), (150, 90, 255))
 
-    def _draw_inward_star_streaks(self, canvas, elapsed, intensity, count=58):
+        for index, color in enumerate(colors):
+            angle = elapsed * (0.055 + index * 0.018) + index * np.pi * 0.74
+            radius = min(small_w, small_h) * (0.24 + 0.08 * index) * growth
+            x = int(center_x + np.cos(angle) * radius * 1.5)
+            y = int(center_y + np.sin(angle * 0.82) * radius * 0.78)
+            cloud_radius = int(min(small_w, small_h) * (0.23 + index * 0.035) * growth)
+            cv2.circle(overlay, (x, y), max(1, cloud_radius), color, -1, cv2.LINE_AA)
+
+        overlay = cv2.GaussianBlur(overlay, (0, 0), 17)
+        overlay = cv2.resize(overlay, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+        cv2.addWeighted(overlay, 0.25 * intensity, canvas, 1.0, 0, dst=canvas)
+
+    def _draw_void_warp_streaks(self, canvas, elapsed, intensity, count=64):
+        intensity = clamp(intensity)
+        if intensity <= 0:
+            return
+
         center = (self.width / 2, self.height / 2)
-        max_radius = np.hypot(self.width, self.height) * 0.68
-        core_limit = min(self.width, self.height) * 0.16
+        max_radius = np.hypot(self.width, self.height) * 0.72
+        core_limit = min(self.width, self.height) * 0.19
         rng = random.Random(9127)
 
-        for _ in range(count):
+        for index in range(count):
             angle = rng.uniform(0, np.pi * 2)
-            phase = (elapsed * rng.uniform(0.42, 1.05) + rng.random()) % 1.0
+            speed = rng.uniform(0.72, 1.9)
+            phase = (elapsed * speed + rng.random()) % 1.0
             distance = core_limit + (1.0 - phase) * (max_radius - core_limit)
-            tail = 28 + 165 * phase * intensity
-            x = center[0] + np.cos(angle) * distance
-            y = center[1] + np.sin(angle) * distance
-            x2 = center[0] + np.cos(angle) * min(max_radius, distance + tail)
-            y2 = center[1] + np.sin(angle) * min(max_radius, distance + tail)
-            alpha = clamp((0.18 + phase * 0.92) * intensity)
-            color = rng.choice(((255, 240, 255), (255, 165, 230), (210, 105, 255)))
+            tail = (80 + 310 * phase) * intensity
+            curve = 0.035 * np.sin(elapsed * 1.4 + index)
+            a1 = angle + curve
+            a2 = angle - curve * 0.5
+            x = center[0] + np.cos(a1) * distance
+            y = center[1] + np.sin(a1) * distance
+            x2 = center[0] + np.cos(a2) * min(max_radius, distance + tail)
+            y2 = center[1] + np.sin(a2) * min(max_radius, distance + tail)
+            alpha = clamp((0.08 + phase * 1.05) * intensity)
+            color = rng.choice(((255, 248, 255), (255, 215, 235), (210, 170, 255), (255, 245, 210)))
             streak_color = tuple(int(channel * alpha) for channel in color)
-            cv2.line(canvas, (int(x), int(y)), (int(x2), int(y2)), streak_color, 1, cv2.LINE_AA)
+            thickness = 1 if phase < 0.72 else 2
+            cv2.line(canvas, (int(x), int(y)), (int(x2), int(y2)), streak_color, thickness, cv2.LINE_AA)
 
-    def _draw_space_distortion_rings(self, canvas, center, elapsed, intensity, close_progress=0.0):
+    def _draw_void_distortion(self, canvas, center, elapsed, intensity, close_progress=0.0):
         close_factor = 1.0 - ease_in_out(close_progress)
         if intensity <= 0 or close_factor <= 0:
             return
 
-        max_radius = min(self.width, self.height) * 0.45
+        max_radius = min(self.width, self.height) * 0.54
         ring = np.zeros_like(canvas)
-        for index in range(3):
-            phase = (elapsed * 0.38 + index * 0.22) % 1.0
-            radius = int((0.32 + phase * 0.72) * max_radius * close_factor)
+        for index in range(5):
+            phase = (elapsed * 0.48 + index * 0.19) % 1.0
+            radius = int((0.18 + phase * 0.82) * max_radius * close_factor)
             alpha = (1.0 - phase) * intensity
             if alpha <= 0.04:
                 continue
-            axes = (radius, max(8, int(radius * (0.42 + 0.035 * np.sin(elapsed + index)))))
-            color = (int(255 * alpha), int(125 * alpha), int(245 * alpha))
-            cv2.ellipse(ring, center, axes, elapsed * 12 + index * 24, 0, 360, color, 1, cv2.LINE_AA)
-        ring = cv2.GaussianBlur(ring, (0, 0), 2)
-        cv2.addWeighted(ring, 0.64, canvas, 1.0, 0, dst=canvas)
+            axes = (radius, max(8, int(radius * (0.48 + 0.04 * np.sin(elapsed + index)))))
+            color = (int(255 * alpha), int(155 * alpha), int(235 * alpha))
+            cv2.ellipse(ring, center, axes, elapsed * 8 + index * 18, 0, 360, color, 1, cv2.LINE_AA)
+        ring = cv2.GaussianBlur(ring, (0, 0), 3)
+        cv2.addWeighted(ring, 0.72, canvas, 1.0, 0, dst=canvas)
 
-    def _draw_accretion_ring(self, canvas, center, radius, elapsed, intensity, formed=1.0):
+    def _draw_void_accretion_ring(self, canvas, center, radius, elapsed, intensity, formed=1.0):
         formed = clamp(formed)
         if formed <= 0:
             return
 
         ring = np.zeros_like(canvas)
-        rx = max(8, int(radius * (1.72 + 0.05 * np.sin(elapsed * 1.8))))
-        ry = max(6, int(radius * (0.50 + 0.03 * np.cos(elapsed * 1.2))))
-        rotation = elapsed * 78
+        rx = max(8, int(radius * (1.92 + 0.05 * np.sin(elapsed * 1.8))))
+        ry = max(6, int(radius * (0.42 + 0.025 * np.cos(elapsed * 1.2))))
 
-        for index, scale in enumerate((1.16, 0.98, 0.80)):
+        for index, scale in enumerate((1.22, 1.03, 0.86, 0.70)):
             axes = (int(rx * scale), max(4, int(ry * scale)))
-            thickness = max(1, int((7 - index * 1.25) * intensity * formed))
+            thickness = max(1, int((8 - index * 1.25) * intensity * formed))
+            rotation = elapsed * (95 + index * 32) * (1 if index % 2 == 0 else -1)
             for arc in range(3):
-                start = int(rotation * (1.0 + index * 0.12) + arc * 120 + index * 18)
-                span = int(42 + 34 * np.sin(elapsed * 1.5 + arc + index))
+                start = int(rotation + arc * 122 + index * 17)
+                span = int(54 + 36 * np.sin(elapsed * 1.6 + arc + index))
                 color = (
-                    int((70 + index * 36) * intensity * formed),
-                    int((188 + index * 14) * intensity * formed),
+                    int((105 + index * 24) * intensity * formed),
+                    int((212 + index * 8) * intensity * formed),
                     int(255 * intensity * formed),
                 )
-                cv2.ellipse(ring, center, axes, -8, start, start + span, color, thickness, cv2.LINE_AA)
+                cv2.ellipse(ring, center, axes, -7, start, start + span, color, thickness, cv2.LINE_AA)
 
-        blur = cv2.GaussianBlur(ring, (0, 0), 7)
-        cv2.addWeighted(blur, 0.70 * intensity * formed, canvas, 1.0, 0, dst=canvas)
+        blur = cv2.GaussianBlur(ring, (0, 0), 9)
+        cv2.addWeighted(blur, 0.85 * intensity * formed, canvas, 1.0, 0, dst=canvas)
         cv2.addWeighted(ring, 0.95 * formed, canvas, 1.0, 0, dst=canvas)
 
-    def _draw_black_hole(self, canvas, center, radius, elapsed, intensity):
+    def _draw_void_singularity(self, canvas, center, radius, elapsed, intensity):
         radius = max(4, int(radius))
+        pulse = 1.0 + 0.025 * np.sin(elapsed * 2.2)
+        radius = max(4, int(radius * pulse))
         halo = np.zeros_like(canvas)
         for scale, color, alpha in (
-            (2.35, (95, 40, 125), 0.16),
-            (1.72, (160, 70, 205), 0.18),
-            (1.18, (245, 230, 255), 0.34),
+            (2.80, (60, 25, 80), 0.13),
+            (2.08, (120, 70, 150), 0.16),
+            (1.34, (245, 236, 255), 0.30),
         ):
             halo_color = tuple(int(channel * alpha) for channel in color)
             cv2.circle(halo, center, int(radius * scale), halo_color, -1 if scale > 1.7 else 3, cv2.LINE_AA)
-        halo = cv2.GaussianBlur(halo, (0, 0), 9)
+        halo = cv2.GaussianBlur(halo, (0, 0), 11)
         cv2.addWeighted(halo, intensity, canvas, 1.0, 0, dst=canvas)
 
-        cv2.circle(canvas, center, int(radius * 1.08), (1, 1, 4), -1, cv2.LINE_AA)
+        cv2.circle(canvas, center, int(radius * 1.10), (2, 2, 5), -1, cv2.LINE_AA)
         cv2.circle(canvas, center, radius, (0, 0, 0), -1, cv2.LINE_AA)
-        rim_color = (int(185 * intensity), int(205 * intensity), int(255 * intensity))
-        cv2.circle(canvas, center, int(radius * (1.03 + 0.02 * np.sin(elapsed * 2.4))), rim_color, 1, cv2.LINE_AA)
+        rim_color = (int(210 * intensity), int(232 * intensity), int(255 * intensity))
+        cv2.circle(canvas, center, int(radius * 1.02), rim_color, 1, cv2.LINE_AA)
 
-    def _render_infinite_void_opening(self, canvas, style, elapsed, progress):
-        center = (self.width // 2, self.height // 2)
-        stage1 = ease_out_cubic(clamp(elapsed / 0.36))
-        stage2 = ease_out_cubic(clamp((elapsed - 0.34) / 0.42))
-        stage3 = ease_out_cubic(clamp((elapsed - 0.72) / 0.48))
-        stage4 = ease_out_cubic(clamp((elapsed - 1.08) / 0.45))
-        stage5 = ease_out_cubic(clamp((elapsed - 1.42) / 0.46))
-        radius = min(self.width, self.height) * (0.035 + 0.15 * stage1 + 0.035 * stage2)
-
-        self._draw_cosmic_atmosphere(canvas, elapsed, 0.85 * progress)
-        self._draw_nebula_expansion(canvas, elapsed, stage3, growth=0.28 + 0.72 * stage3)
-        draw_starfield(canvas, self.stars, elapsed, color=(255, 230, 250), intensity=0.25 + 0.45 * progress, pull=0.8 * progress)
-        self._draw_space_distortion_rings(canvas, center, elapsed, 0.72 * stage4)
-        self._draw_inward_star_streaks(canvas, elapsed * (1.0 + 1.8 * stage4), 0.85 * stage4, count=30)
-        self._draw_accretion_ring(canvas, center, radius, elapsed * (0.7 + 1.8 * stage2), 0.95 * progress, formed=stage2)
-        self._draw_black_hole(canvas, center, radius, elapsed, 1.0)
-
-        if stage5 > 0:
-            draw_glowing_text(canvas, "DOMAIN EXPANSION", (self.width // 2, int(self.height * 0.37)),
-                font_scale=1.35 + 0.16 * stage5, color=style["color"], thickness=3, glow_layers=5, alpha=stage5)
-            draw_glowing_text(canvas, "INFINITE VOID", (self.width // 2, int(self.height * 0.50)),
-                font_scale=1.05 + 0.12 * stage5, color=style["secondary"], thickness=2, glow_layers=4, alpha=stage5)
-
-    def _render_infinite_void(self, canvas, style, elapsed, intensity, close_progress):
+    def _render_infinite_void(self, canvas, style, elapsed, intensity, close_progress, timeline):
         center = (self.width // 2, self.height // 2)
         collapse = ease_in_out(close_progress)
-        draw_background_image(canvas, self.backgrounds.get("InfiniteVoid"), alpha=0.22 * intensity)
-        active = ease_out_cubic(clamp(elapsed / 1.3))
-        black_hole_radius = min(self.width, self.height) * (0.20 + 0.018 * np.sin(elapsed * 1.2))
-        black_hole_radius *= (1.0 - 0.72 * collapse)
+        state = timeline["state"]
+        progress = timeline["progress"]
+        reveal = timeline["reveal"]
+        active = ease_out_cubic(clamp((elapsed - OPENING_DURATION - REVEAL_DURATION) / 1.3))
 
-        self._draw_cosmic_atmosphere(canvas, elapsed, intensity)
-        self._draw_nebula_expansion(canvas, elapsed, intensity, growth=0.9 + 0.12 * np.sin(elapsed * 0.35))
-        draw_starfield(canvas, self.stars, elapsed * 0.55, color=style["secondary"], intensity=0.56 * intensity, pull=1.4 * intensity)
-        self._draw_inward_star_streaks(canvas, elapsed * (1.3 + intensity), 0.82 * intensity, count=36)
-        self._draw_space_distortion_rings(canvas, center, elapsed, 0.86 * intensity, close_progress)
-        self._draw_accretion_ring(canvas, center, black_hole_radius, elapsed * 1.15, intensity, formed=active)
-        self._draw_black_hole(canvas, center, black_hole_radius, elapsed, intensity)
+        draw_background_image(canvas, self.backgrounds.get("InfiniteVoid"), alpha=0.08 * intensity * (1.0 - collapse))
 
-        lens = np.zeros_like(canvas)
-        cv2.ellipse(lens, center, (int(black_hole_radius * 2.25), int(black_hole_radius * 0.64)), -8, 200, 340, (255, 245, 255), 2, cv2.LINE_AA)
-        lens = cv2.GaussianBlur(lens, (0, 0), 7)
-        cv2.addWeighted(lens, 0.45 * intensity * (1.0 - collapse), canvas, 1.0, 0, dst=canvas)
+        if state == DomainState.OPENING:
+            singularity = ease_out_cubic(progress)
+            self._draw_void_atmosphere(canvas, elapsed, 0.24 * intensity)
+            self._draw_void_nebula(canvas, elapsed, 0.16 * intensity, growth=0.55)
+            self._draw_void_warp_streaks(canvas, elapsed * 0.45, 0.22 * singularity * intensity, count=22)
+            self._draw_void_singularity(canvas, center, min(self.width, self.height) * (0.018 + 0.052 * singularity), elapsed, 0.9 * intensity)
+            return
 
-    def _render_malevolent_shrine(self, canvas, style, elapsed, intensity, close_progress):
-        now = self.active_started_at + elapsed
+        growth = reveal if state == DomainState.REVEAL else 1.0
+        collapse_scale = 1.0 - 0.82 * collapse
+        black_hole_radius = min(self.width, self.height) * (0.065 + 0.17 * growth)
+        black_hole_radius *= collapse_scale
+
+        atmosphere_level = intensity * (0.48 + 0.52 * growth) * (1.0 - collapse)
+        nebula_level = intensity * growth * (1.0 - collapse)
+        streak_level = intensity * (0.42 + 0.58 * active) * growth * (1.0 - collapse)
+        ring_level = intensity * growth * (1.0 - collapse)
+
+        self._draw_void_atmosphere(canvas, elapsed, atmosphere_level)
+        self._draw_void_nebula(canvas, elapsed, nebula_level, growth=0.72 + 0.28 * growth)
+        self._draw_void_warp_streaks(canvas, elapsed * (0.95 + 0.8 * active), streak_level, count=42 if state == DomainState.REVEAL else 64)
+        self._draw_void_distortion(canvas, center, elapsed, ring_level, close_progress)
+        self._draw_void_accretion_ring(canvas, center, black_hole_radius, elapsed, ring_level, formed=growth * collapse_scale)
+        self._draw_void_singularity(canvas, center, black_hole_radius, elapsed, intensity * (1.0 - collapse))
+
+        if close_progress > 0:
+            fade = np.zeros_like(canvas)
+            cv2.circle(fade, center, int(black_hole_radius * (1.8 + collapse * 1.8)), (0, 0, 0), -1, cv2.LINE_AA)
+            fade = cv2.GaussianBlur(fade, (0, 0), 19)
+            cv2.addWeighted(fade, 0.40 * collapse, canvas, 1.0, 0, dst=canvas)
+
+    def _render_malevolent_shrine(self, canvas, style, elapsed, intensity, close_progress, timeline):
+        now = self.domain_started_at + elapsed
         close = ease_in_out(close_progress)
-        shrine_alpha = ease_out_cubic(clamp((elapsed - 0.25) / 0.75)) * (1.0 - close)
+        state = timeline["state"]
+        progress = timeline["progress"]
+        reveal = timeline["reveal"]
+        opening = progress if state == DomainState.OPENING else 1.0
+        shrine_form = (0.32 * progress) if state == DomainState.OPENING else reveal
+        shrine_alpha = shrine_form * (1.0 - close)
         video_frame = self._read_video_background("MalevolentShrine", now)
 
-        draw_background_image(canvas, self.backgrounds.get("MalevolentShrine"), alpha=0.18 * intensity)
-        draw_background_image(canvas, video_frame, alpha=0.12 * intensity)
-        draw_red_fog(canvas, self.red_fog, elapsed, intensity=0.95 * intensity)
+        draw_background_image(canvas, self.backgrounds.get("MalevolentShrine"), alpha=0.12 * intensity * reveal * (1.0 - close))
+        draw_background_image(canvas, video_frame, alpha=0.10 * intensity * reveal * (1.0 - close))
+        draw_red_fog(canvas, self.red_fog, elapsed, intensity=(0.35 + 0.6 * reveal) * intensity * opening * (1.0 - close))
 
         red_wash = np.zeros_like(canvas)
-        red_wash[:, :] = (0, 0, int(95 * intensity))
-        cv2.addWeighted(red_wash, 0.16 * intensity, canvas, 1.0, 0, dst=canvas)
+        red_wash[:, :] = (0, 0, int(95 * intensity * (0.35 + 0.65 * reveal) * (1.0 - close)))
+        cv2.addWeighted(red_wash, 0.10 * intensity * opening * (1.0 - close), canvas, 1.0, 0, dst=canvas)
 
         horizon = int(self.height * 0.72)
-        cv2.rectangle(canvas, (0, horizon), (self.width, self.height), (0, 0, int(28 * intensity)), -1)
+        cv2.rectangle(canvas, (0, horizon), (self.width, self.height), (0, 0, int(28 * intensity * reveal * (1.0 - close))), -1)
         draw_shrine_silhouette(
             canvas,
-            center=(self.width // 2, int(self.height * 0.49)),
-            scale=0.82 + 0.08 * intensity,
+            center=(self.width // 2, int(self.height * (0.54 - 0.05 * shrine_form))),
+            scale=0.72 + 0.18 * shrine_form,
             intensity=0.9 * shrine_alpha,
             pulse=np.sin(elapsed * 4.0),
         )
 
-        if self.state == DomainState.DOMAIN_ACTIVE and now >= self.next_slash_at:
+        if state == DomainState.REVEAL and not self.reveal_action_done and progress > 0.55:
+            self._spawn_slash(intensity)
+            self.reveal_action_done = True
+
+        if state == DomainState.ACTIVE and now >= self.next_slash_at:
             if random.random() < 0.82 * intensity:
                 self._spawn_slash(intensity)
             self.next_slash_at = now + random.uniform(0.16, 0.46)
@@ -780,39 +870,44 @@ class DomainScene:
         for slash in self.slashes:
             draw_slash_attack(canvas, slash, intensity=slash["intensity"] * (1.0 - close))
 
-        if random.random() < 0.16 * intensity and close_progress <= 0:
+        if state == DomainState.ACTIVE and random.random() < 0.16 * intensity and close_progress <= 0:
             apply_rgb_glitch(canvas, intensity=random.uniform(0.18, 0.42) * intensity)
 
-        if random.random() < 0.10 * intensity:
+        if state == DomainState.ACTIVE and random.random() < 0.10 * intensity:
             draw_glitch(canvas, intensity=0.18 * intensity)
 
-    def _render_hollow_purple(self, canvas, style, elapsed, intensity, close_progress):
+    def _render_hollow_purple(self, canvas, style, elapsed, intensity, close_progress, timeline):
         center = (self.width // 2, self.height // 2)
         close = ease_in_out(close_progress)
+        state = timeline["state"]
+        progress = timeline["progress"]
+        reveal = timeline["reveal"]
 
-        # Growing orb: starts small, expands to 250px max
-        orb_radius = min(40 + int(elapsed * 60), 250)
-        orb_radius = max(6, int(orb_radius * (1.0 - 0.82 * close)))
+        if state == DomainState.OPENING:
+            orb_radius = int(min(self.width, self.height) * (0.035 + 0.04 * progress))
+            draw_purple_atmosphere(canvas, elapsed, intensity=0.35 * intensity * progress)
+            draw_radial_streaks(canvas, center, elapsed * 0.75, style["secondary"], intensity=0.18 * intensity * progress, count=10)
+            draw_hollow_purple_orb(canvas, center, orb_radius, elapsed, intensity=0.85 * intensity)
+            return
 
-        open_growth = ease_out_cubic(clamp(elapsed / 2.4))
-        unstable_pulse = 0.86 + 0.14 * np.sin(elapsed * 4.8)
-        base_radius = min(self.width, self.height) * (0.045 + 0.185 * open_growth)
+        orb_radius = int(min(self.width, self.height) * (0.075 + 0.22 * reveal))
+        orb_radius = max(6, int(orb_radius * (1.0 - 0.88 * close)))
 
-        draw_purple_atmosphere(canvas, elapsed, intensity=0.85 * intensity)
-        draw_radial_streaks(canvas, center, elapsed * 0.9, style["secondary"], intensity=0.28 * intensity, count=16)
-        draw_hollow_distortion_rings(canvas, center, elapsed, intensity=0.85 * intensity, close_progress=close_progress)
-        draw_shockwaves(canvas, center, elapsed, style["color"], intensity=0.42 * intensity, interval=0.86)
-        draw_hollow_energy_rings(canvas, center, int(orb_radius * 1.32), elapsed, intensity=intensity)
-        draw_vortex(canvas, center, int(orb_radius * 3.25), style["secondary"], rotation=-elapsed * 1.35, rings=7, intensity=0.55 * intensity)
+        draw_purple_atmosphere(canvas, elapsed, intensity=(0.45 + 0.4 * reveal) * intensity)
+        draw_radial_streaks(canvas, center, elapsed * 0.9, style["secondary"], intensity=0.28 * intensity * reveal, count=16)
+        draw_hollow_distortion_rings(canvas, center, elapsed, intensity=0.85 * intensity * reveal, close_progress=close_progress)
+        draw_shockwaves(canvas, center, elapsed, style["color"], intensity=0.42 * intensity * reveal, interval=0.86)
+        draw_hollow_energy_rings(canvas, center, int(orb_radius * (1.08 + 0.24 * reveal)), elapsed, intensity=intensity * reveal)
+        draw_vortex(canvas, center, int(orb_radius * 3.25), style["secondary"], rotation=-elapsed * 1.35, rings=7, intensity=0.55 * intensity * reveal)
         draw_hollow_purple_orb(canvas, center, orb_radius, elapsed, intensity=intensity)
 
-        # Expanding shockwave ring every second
-        shockwave_radius = int((elapsed % 1.0) * 300)
-        sw_alpha = 1.0 - (elapsed % 1.0)
-        sw_color = tuple(int(c * sw_alpha * intensity) for c in style["color"])
-        cv2.circle(canvas, center, max(1, shockwave_radius), sw_color, 3, cv2.LINE_AA)
+        if state in (DomainState.REVEAL, DomainState.ACTIVE):
+            shockwave_radius = int((elapsed % 1.0) * 300)
+            sw_alpha = 1.0 - (elapsed % 1.0)
+            sw_color = tuple(int(c * sw_alpha * intensity * reveal) for c in style["color"])
+            cv2.circle(canvas, center, max(1, shockwave_radius), sw_color, 3, cv2.LINE_AA)
 
-        if self.state == DomainState.DOMAIN_CLOSING:
+        if state == DomainState.CLOSING:
             collapse_flash = np.zeros_like(canvas)
             cv2.circle(collapse_flash, center, int(orb_radius * (1.6 + close * 2.4)), style["secondary"], 1, cv2.LINE_AA)
             cv2.addWeighted(collapse_flash, 0.55 * (1.0 - close), canvas, 1.0, 0, dst=canvas)
@@ -821,9 +916,13 @@ class DomainScene:
         center = (self.width // 2, self.height // 2)
         draw_vortex(canvas, center, int(260 * intensity * (1.0 - 0.65 * close_progress)), style["color"], rotation=elapsed, rings=6, intensity=intensity)
 
-    def _draw_title(self, canvas, style, elapsed, intensity, close_progress):
-        reveal = ease_out_cubic(clamp((elapsed - 0.35) / 0.7))
-        alpha = reveal * (1.0 - ease_in_out(close_progress))
+    def _draw_title(self, canvas, style, timeline, intensity, close_progress):
+        if timeline["state"] == DomainState.OPENING:
+            return
+
+        reveal_scale, reveal_alpha = scale_fade(timeline["reveal"], start_scale=0.0, end_scale=1.0)
+        close_scale = 1.0 - 0.18 * ease_in_out(close_progress)
+        alpha = reveal_alpha * (1.0 - ease_in_out(close_progress))
         if alpha <= 0:
             return
 
@@ -831,17 +930,18 @@ class DomainScene:
         if self.domain == "MalevolentShrine":
             flicker = 0.78 + 0.22 * (random.random() if random.random() < 0.35 else 1.0)
 
+        elapsed = timeline["domain_elapsed"]
         pulse = (1.0 + 0.035 * np.sin(elapsed * 3.2)) * flicker
-        scale_push = 0.16 * (1.0 - reveal)
+        scale_push = 0.16 * (1.0 - reveal_scale)
         center_x = self.width // 2
         center_y = int(self.height * 0.42)
-        y_offset = int((1.0 - reveal) * 44)
+        y_offset = int((1.0 - reveal_scale) * 44)
 
         draw_glowing_text(
             canvas,
             "DOMAIN EXPANSION",
             (center_x, center_y - 56 + y_offset),
-            font_scale=(1.55 + scale_push) * pulse,
+            font_scale=(1.55 + scale_push) * pulse * close_scale,
             color=style["color"],
             thickness=3,
             glow_layers=5,
@@ -851,7 +951,7 @@ class DomainScene:
             canvas,
             style["title"],
             (center_x, center_y + 42 + y_offset),
-            font_scale=(1.16 + scale_push * 0.7) * pulse,
+            font_scale=(1.16 + scale_push * 0.7) * pulse * close_scale,
             color=style["secondary"],
             thickness=2,
             glow_layers=4,

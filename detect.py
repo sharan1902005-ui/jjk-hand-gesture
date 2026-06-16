@@ -67,7 +67,7 @@ def main():
     sequence_length = 30
     confidence_threshold = 0.85
     activation_buffer = 0.2
-    target_fps = 45.0
+    target_fps = 60.0
     screen_width = 960
     screen_height = 540
     prediction_interval = 3
